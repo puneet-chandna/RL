@@ -522,6 +522,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         draft = get_draft_config(policy)
         is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
+        train_cap = policy.get("train_max_physical_rows_per_dispatch")
+        batch_size = policy["train_global_batch_size"]
+
+        # full-batch training
+        if not streaming and train_cap is not None and train_cap < batch_size:
+            raise_unsupported_feature(
+                feature=f"policy.train_max_physical_rows_per_dispatch={train_cap}",
+                condition="using non-streaming AutoModel SingleController training",
+                suggestion=f"unset the cap or set it to at least policy.train_global_batch_size ({batch_size}).",
+            )
 
         # streaming training
         if grpo is not None and streaming and is_vlm:
