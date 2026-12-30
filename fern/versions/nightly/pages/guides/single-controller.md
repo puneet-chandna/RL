@@ -24,10 +24,13 @@ AutoModel supports text GRPO on dense and MoE models with full-parameter trainin
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
+Packing, CPU offload, HSDP, draft training, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
+
+Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
 
@@ -179,7 +182,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
     This reload API path has the same limitations described in [Weight Refit](/guides/refit#vllm-reload-api).
 
-3. **One RL step = one training batch.** The batch a step trains on is the whole step (see `validate_single_controller_config` in [nemo_rl/algorithms/single_controller_utils/config.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/single_controller_utils/config.py)). A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently; the exemplar defaults the critic count to `${ppo.ppo_epochs}`.
+3. **One RL step = one training batch.** [`validate_config`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/config/validation/__init__.py) checks at startup that the training batch covers the entire step. A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently. The exemplar defaults the critic count to `${ppo.ppo_epochs}`.
 
     ```python
     num_prompts_per_step * num_generations_per_prompt == policy.train_global_batch_size
@@ -492,7 +495,7 @@ Field definitions:
 
 `policy.logprob_max_physical_rows_per_dispatch` independently caps policy and reference logprob dispatches. If omitted, it inherits the training cap; explicit `null` disables the logprob cap.
 
-For **automatic splitting**, each cap must be a positive multiple of the policy DP size. Under static batching, multiply the DP size by the corresponding training microbatch or logprob batch size instead. When no logprob batch size or call override is set, the splitter uses the training microbatch size. `train/policy_train_dispatches` counts completed worker dispatches across the step, which can exceed the number of sampler chunks.
+For **automatic splitting**, each cap must be a positive multiple of the policy DP size. Under static batching, multiply the DP size by the corresponding training microbatch or logprob batch size instead. Without a call override, Megatron needs `policy.logprob_batch_size`; AutoModel falls back to `policy.train_micro_batch_size` if the logprob batch size is omitted. `train/policy_train_dispatches` counts completed worker dispatches across the step, which can exceed the number of sampler chunks.
 
 **SFT v2** only supports the training cap. Producer-placed batches are not split: the cap can be any positive row count. If the combined physical rows across DP ranks exceed it, dispatch fails before sending backward work to workers. Leave both caps unset or `null` on other training entry points and on non-policy models.
 
@@ -715,7 +718,8 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 The SC path is still under active development. Feature gaps are tracked in [issue #2625](https://github.com/NVIDIA-NeMo/RL/issues/2625). Notable items:
 
 - Multimodal/VLM PPO is supported with vLLM generation and Megatron policy/value workers for Qwen2.5-VL-style wrappers. The critic must use the same VLM as the policy. The validated path uses TP=2, PP=1, CP=1, and no sequence packing; wrappers that self-pack or slice context-parallel inputs are not yet supported by the value worker. See the [multimodal PPO guide](/guides/ppo#multimodal-ppo).
-- Multimodal/VLM GRPO is supported with Megatron generation. Set `policy.is_vlm: true`; see the [CLEVR Single-Controller recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml).
+- For multimodal/VLM GRPO, set `policy.is_vlm: true` and leave `grpo.deduplicate_multimodal_data` disabled. SingleController stores media per completion.
+  Use [AutoModel full-batch training](#automodel-full-batch-baseline) with disaggregated async vLLM or use Megatron generation as shown in the [CLEVR Single-Controller recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml).
 - NeMo-Gym token capture also supports Omni dynamic-resolution images and native video rollouts with async vLLM generation and a Megatron learner, and with Megatron Inference generation through the same media columns and finalizer (the expanded-prefix splicing that backend adds is described in [Token-capture ledger](/design-docs/token-capture-ledger#multimodal-rollouts-on-megatron-inference)).
   With `token_capture.enabled: true` and the VLM processor configured, workers capture the processed media used for inference together with each call's token delta.
   RL hands the owned tensors (`imgs`, `imgs_sizes`, and optional `num_frames`) to Gym's `complete_call_from_response` as opaque attachments, and the TQ sink writes them in the same `put` as the token columns, so `staged` coordinates acknowledge tokens and pixels together and a failed write is `capture_failed` at call time. Tensors keep their native shapes and dtypes on the wire; two per-row flags (`media_present`, `media_has_frames`) mark which rows carry pixels and whether they are video. Media-enabled staging partitions carry these columns on every row; text-only runs register and read none of them.
