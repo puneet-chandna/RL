@@ -33,6 +33,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     QueueRecycleSamplerConfig,
     SamplerConfig,
+    WeightFifoSamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
@@ -386,6 +387,27 @@ def test_reinforce_k_forest_requires_full_step_token_reduction() -> None:
     cfg.async_rl.min_groups_for_streaming_train = 1
     with pytest.raises(ValueError, match="REINFORCE-K.*min_groups_for_streaming_train"):
         check_single_controller(cfg)
+
+
+@pytest.mark.parametrize(
+    ("groups", "lookahead", "forest", "beta"),
+    [(2, 0, True, 0.001), (1, 1, True, 0.001), (2, 1, False, 0.001), (2, 1, True, 0.0)],
+    ids=["zero-lookahead", "single-group", "non-forest", "ordinary-grpo"],
+)
+def test_reinforce_k_forest_allows_safe_weight_fifo_cases(
+    groups: int, lookahead: int, forest: bool, beta: float
+) -> None:
+    cfg = _master_config(
+        num_prompts_per_step=groups,
+        sampler=WeightFifoSamplerConfig(max_staleness_versions=lookahead),
+    )
+    cfg.loss_fn.reinforce_k_beta = beta
+    cfg.loss_fn.force_on_policy_ratio = True
+    if forest:
+        cfg.token_capture = TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True)
+        )
+    check_single_controller(cfg)
 
 
 def _single_forward_config() -> MasterConfig:
